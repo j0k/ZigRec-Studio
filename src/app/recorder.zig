@@ -13,6 +13,8 @@ const win32 = @import("../win32.zig");
 const capture = @import("../capture/capture.zig");
 const capture_types = @import("../capture/capture_types.zig");
 const cursor = @import("../capture/cursor.zig");
+const camera = @import("../capture/camera.zig");
+const bubble = @import("../capture/bubble.zig");
 const pan = @import("../capture/pan.zig");
 const pace = @import("../capture/pace.zig");
 const events = @import("../file/events.zig");
@@ -73,6 +75,32 @@ pub const Settings = struct {
     /// копией и не должны смотреть в чужую память.
     mic_device: [256]u8 = @splat(0),
     mic_device_len: usize = 0,
+
+    /// Кружок с веб-камеры (#196).
+    camera: bool = false,
+    cam_device: [camera.max_id]u8 = @splat(0),
+    cam_device_len: usize = 0,
+    cam_size: u8 = bubble.default_size_pct,
+    cam_margin: u8 = bubble.default_margin_pct,
+    cam_corner: bubble.Corner = .bottom_right,
+    cam_mirror: bool = true,
+    cam_border: u8 = @intCast(bubble.default_border),
+    /// Разрешение камеры: ноль — «авто».
+    cam_w: u16 = 0,
+    cam_h: u16 = 0,
+    /// Где кружок в кадре: тысячные доли ширины и высоты области.
+    /// Минус — место по углу кадра, как раньше.
+    cam_fx: i32 = -1,
+    cam_fy: i32 = -1,
+
+    pub fn camDevice(self: *const Settings) []const u8 {
+        return self.cam_device[0..self.cam_device_len];
+    }
+
+    pub fn setCamDevice(self: *Settings, id: []const u8) void {
+        self.cam_device_len = @min(id.len, self.cam_device.len);
+        @memcpy(self.cam_device[0..self.cam_device_len], id[0..self.cam_device_len]);
+    }
 
     pub fn micDevice(self: *const Settings) []const u8 {
         return self.mic_device[0..self.mic_device_len];
@@ -232,6 +260,14 @@ pub const Recorder = struct {
     /// Где область сейчас: при автопанораме и слежении за окном она едет.
     area_x: std.atomic.Value(i32) = .init(0),
     area_y: std.atomic.Value(i32) = .init(0),
+    /// Последний кадр камеры для окна-кружка: человек видит себя на экране,
+    /// а в запись это окно не попадает (оно исключено из захвата).
+    view_buf: ?[]u8 = null,
+    view_w: u32 = 0,
+    view_h: u32 = 0,
+    view_stride: usize = 0,
+    view_lock: std.atomic.Value(bool) = .init(false),
+    view_last_ns: u64 = 0,
     /// Куда область просят сдвинуть мышью за углы (#195): окно кладёт сюда
     /// координаты рабочего стола, поток переводит их в координаты кадра.
     want_area_x: std.atomic.Value(i32) = .init(0),
@@ -344,6 +380,48 @@ pub const Recorder = struct {
 
     pub fn isBusy(self: *Recorder) bool {
         return self.state() != .idle;
+    }
+
+    pub const SelfView = struct {
+        pixels: []const u8,
+        w: u32,
+        h: u32,
+        stride: usize,
+    };
+
+    /// Скопировать последний кадр камеры: по нему окно-кружок рисует
+    /// «себя» на экране. Копия под коротким замком — кадр камеры живёт
+    /// в своём потоке и может смениться в любой миг.
+    pub fn copySelfView(self: *Recorder, dst: []u8) ?SelfView {
+        if (self.view_w == 0) return null;
+        const need = @as(usize, self.view_w) * @as(usize, self.view_h) * 4;
+        if (dst.len < need) return null;
+        while (self.view_lock.swap(true, .acquire)) win32.c.Sleep(0);
+        defer self.view_lock.store(false, .release);
+        if (self.view_w == 0) return null;
+        @memcpy(dst[0..need], self.view_buf.?[0..need]);
+        return .{ .pixels = dst[0..need], .w = self.view_w, .h = self.view_h, .stride = @as(usize, self.view_w) * 4 };
+    }
+
+    fn storeSelfView(self: *Recorder, f: camera.Frame) void {
+        const need = @as(usize, f.width) * @as(usize, f.height) * 4;
+        if (self.view_buf == null or self.view_buf.?.len < need) {
+            if (self.view_buf) |b| self.allocator.free(b);
+            self.view_buf = self.allocator.alloc(u8, need) catch null;
+            if (self.view_buf == null) return;
+        }
+        while (self.view_lock.swap(true, .acquire)) win32.c.Sleep(0);
+        defer self.view_lock.store(false, .release);
+        const dst = self.view_buf.?;
+        var row: u32 = 0;
+        while (row < f.height) : (row += 1) {
+            const from = @as(usize, row) * f.stride;
+            const to = @as(usize, row) * @as(usize, f.width) * 4;
+            @memcpy(dst[to..][0 .. @as(usize, f.width) * 4], f.pixels[from..][0 .. @as(usize, f.width) * 4]);
+        }
+        self.view_w = f.width;
+        self.view_h = f.height;
+        self.view_stride = @as(usize, f.width) * 4;
     }
 
     pub fn snapshot(self: *Recorder) Progress {
@@ -498,6 +576,12 @@ pub const Recorder = struct {
 
     fn loop(self: *Recorder, src: source.Source, settings: Settings) !void {
         const path = self.path_buf[0..self.path_len];
+        defer {
+            if (self.view_buf) |b| self.allocator.free(b);
+            self.view_buf = null;
+            self.view_w = 0;
+            self.view_stride = 0;
+        }
 
         // Автопанорама — через GDI: DXGI отдаёт кадр только когда стол
         // меняется, а область едет и при неподвижном столе — кадр нужен всегда.
@@ -563,8 +647,41 @@ pub const Recorder = struct {
 
         var painter = cursor.Painter.init(self.allocator, .{ .draw = settings.cursor, .clicks = settings.clicks });
         defer painter.deinit();
+
+        // Кружок с камеры (#196). Камера поднимается до первого кадра:
+        // если её нет или она занята, запись всё равно начинается, а в
+        // итоге будет сказано, почему кружка не было.
+        var cam: ?*camera.Capture = null;
+        var cam_failed: ?camera.Failure = null;
+        if (settings.camera) {
+            // Превью могло ещё не отпустить устройство: ждём его, но
+            // недолго — камера освобождается за один кадр.
+            _ = camera.waitFree(800);
+            cam = camera.Capture.start(self.allocator, settings.camDevice(), .{
+                .width = settings.cam_w,
+                .height = settings.cam_h,
+            }) catch |err| blk: {
+                cam_failed = failureOf(err);
+                break :blk null;
+            };
+            if (cam) |cp| {
+                if (cp.waitReady(1500)) |why| {
+                    cam_failed = why;
+                    cp.deinit();
+                    cam = null;
+                }
+            }
+        }
+        defer if (cam) |cp| cp.deinit();
+        const cam_at = bubblePlacement(area, &settings);
+        const cam_style = bubble.Style{
+            .border = settings.cam_border,
+            .mirror = settings.cam_mirror,
+        };
         const out_stride = area.width * 4;
-        const canvas: ?[]u8 = if (settings.cursor)
+        // Свой буфер нужен и для курсора, и для кружка: кадр захвата
+        // открыт только на чтение, а рисовать надо поверх.
+        const canvas: ?[]u8 = if (settings.cursor or cam != null)
             try self.allocator.alloc(u8, @as(usize, out_stride) * area.height)
         else
             null;
@@ -597,6 +714,8 @@ pub const Recorder = struct {
         defer if (layer_fw) |*fw| fw.interface.flush() catch {};
         var tap = event_tap.Tap{};
         var last_frame_time: u64 = 0;
+        // Когда последний раз писали кадр на неподвижном экране.
+        var last_static_ns: u64 = 0;
 
         self.backend_raw.store(@intFromEnum(cap.backend()), .monotonic);
         self.area_w.store(area.width, .monotonic);
@@ -645,6 +764,35 @@ pub const Recorder = struct {
                 try sound.drain(&enc);
                 self.publishSound(&sound);
                 self.elapsed_ns.store(clock.elapsed(win32.nowNs()), .monotonic);
+                if (cam_failed == null) {
+                    if (cam) |cp| {
+                        if (canvas) |buf| {
+                            // Кружок живёт и на неподвижном экране: без этого
+                            // лицо замирало бы до первого движения мыши.
+                            // Десяти кадров в секунду хватает, чтобы оно
+                            // двигалось, и это втрое дешевле полного темпа.
+                            const now_ns = clock.frameTime(win32.nowNs());
+                            if (now_ns -| last_static_ns >= 100 * std.time.ns_per_ms) {
+                                if (cp.begin()) |f| {
+                                    defer cp.unlock();
+                                    bubble.draw(buf, out_stride, area.width, area.height, f.pixels, f.width, f.height, f.stride, cam_at, cam_style);
+                                    // Снимок для окна-кружка делаем и здесь: на
+                                    // неподвижном экране кадры идут только отсюда,
+                                    // и без этого лицо на экране замирало.
+                                    const now_view = win32.nowNs();
+                                    if (now_view -| self.view_last_ns >= 50 * std.time.ns_per_ms) {
+                                        self.view_last_ns = now_view;
+                                        self.storeSelfView(f);
+                                    }
+                                }
+                                try enc.writeFrame(buf, out_stride, now_ns);
+                                last_static_ns = now_ns;
+                                last_frame_time = now_ns;
+                                _ = self.frames.fetchAdd(1, .monotonic);
+                            }
+                        }
+                    }
+                }
                 continue;
             };
 
@@ -737,6 +885,23 @@ pub const Recorder = struct {
                     screen.y + current.y,
                     frame.timestamp_ns,
                 );
+                // Кружок поверх курсора: если мышь забрела в угол, она не
+                // должна просвечивать сквозь лицо.
+                if (cam_failed == null) {
+                    if (cam) |cp| {
+                        if (cp.begin()) |f| {
+                            defer cp.unlock();
+                            bubble.draw(buf, out_stride, area.width, area.height, f.pixels, f.width, f.height, f.stride, cam_at, cam_style);
+                            // Кадр для окна-кружка на экране: восемь раз в
+                            // секунду довольно, копия стоит доли миллисекунды.
+                            const now_view = win32.nowNs();
+                            if (now_view -| self.view_last_ns >= 50 * std.time.ns_per_ms) {
+                                self.view_last_ns = now_view;
+                                self.storeSelfView(f);
+                            }
+                        }
+                    }
+                }
                 pixels = buf;
                 pixels_stride = out_stride;
             }
@@ -782,15 +947,56 @@ pub const Recorder = struct {
             "";
 
         var buf: [256]u8 = undefined;
-        const text = lang.print(&buf, "готово: {d} кадров, {d:.1} с{s}, файл {s}", .{
+        const cam_suffix: []const u8 = if (settings.camera)
+            (if (cam_failed) |why| switch (why) {
+                .startup => lang.t(", БЕЗ КАМЕРЫ: Media Foundation не поднялся"),
+                .not_found => lang.t(", БЕЗ КАМЕРЫ: камера не найдена"),
+                .open => lang.t(", БЕЗ КАМЕРЫ: камера занята или не открылась"),
+                .format => lang.t(", БЕЗ КАМЕРЫ: камера не отдала кадров"),
+                .lost => lang.t(", камера пропала посреди записи"),
+            } else lang.t(", с камерой"))
+        else
+            "";
+        const text = lang.print(&buf, "готово: {d} кадров, {d:.1} с{s}{s}, файл {s}", .{
             summary.frames,
             @as(f64, @floatFromInt(summary.duration_ns)) / @as(f64, std.time.ns_per_s),
             sound_text,
+            cam_suffix,
             std.fs.path.basename(path),
         }) catch lang.t("готово");
         self.setMessage(text);
     }
 };
+
+/// Где встанет кружок в кадре записи (#196).
+///
+/// Место хранится долей от области (тысячные), а не точками на столе:
+/// тогда «поставил здесь» одинаково верно и для всего экрана, и для
+/// маленькой области, и для окна, которое двигают. Долю переводим в
+/// координаты кадра и прижимаем к краю, если круг не влезает целиком.
+fn bubblePlacement(area: Rect, settings: *const Settings) bubble.Placement {
+    const d = bubble.diameterFor(area.width, area.height, settings.cam_size);
+    if (settings.cam_fx < 0 or settings.cam_fy < 0) {
+        return bubble.layout(area.width, area.height, settings.cam_size, settings.cam_margin, settings.cam_corner);
+    }
+    const max_x = @max(@as(i32, @intCast(area.width)) - @as(i32, @intCast(d)), 0);
+    const max_y = @max(@as(i32, @intCast(area.height)) - @as(i32, @intCast(d)), 0);
+    return .{
+        .x = std.math.clamp(@divTrunc(settings.cam_fx * @as(i32, @intCast(area.width)), 1000), 0, max_x),
+        .y = std.math.clamp(@divTrunc(settings.cam_fy * @as(i32, @intCast(area.height)), 1000), 0, max_y),
+        .diameter = d,
+    };
+}
+
+fn failureOf(err: anyerror) camera.Failure {
+    return switch (err) {
+        camera.Error.StartupFailed => .startup,
+        camera.Error.NotFound => .not_found,
+        camera.Error.FormatRejected => .format,
+        camera.Error.Lost => .lost,
+        else => .open,
+    };
+}
 
 /// `ZIGREC_SLOW_FINISH_MS=1500` в окружении — и закрытие файла длится
 /// полторы секунды дольше. Стенд `stop-smoke` под этим стучит в окно.
@@ -915,6 +1121,25 @@ test "подписи состояния переводятся вместе с �
     defer lang.set(.ru);
     try std.testing.expectEqualStrings("ready", State.idle.label());
     try std.testing.expectEqualStrings("recording", State.recording.label());
+}
+
+test "кружок, поставленный мышью, переводится в координаты кадра" {
+    var s = Settings{};
+    s.cam_fx = 625;
+    s.cam_fy = 556;
+    s.cam_size = 22;
+    const area = Rect{ .x = 100, .y = 100, .width = 1280, .height = 720 };
+    const at = bubblePlacement(area, &s);
+    try std.testing.expectEqual(@as(i32, 800), at.x);
+    try std.testing.expectEqual(@as(i32, 400), at.y);
+    try std.testing.expectEqual(@as(u32, 158), at.diameter);
+
+    // Доля за краем — прижимается к краю, но не пропадает.
+    s.cam_fx = 2000;
+    s.cam_fy = 2000;
+    const far = bubblePlacement(area, &s);
+    try std.testing.expectEqual(@as(i32, 1280) - @as(i32, @intCast(far.diameter)), far.x);
+    try std.testing.expectEqual(@as(i32, 720) - @as(i32, @intCast(far.diameter)), far.y);
 }
 
 test "сдвиг области просят у записи, а без неё он не проходит" {

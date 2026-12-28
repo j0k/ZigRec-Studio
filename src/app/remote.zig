@@ -274,7 +274,12 @@ pub fn levelCaption() Rect {
 /// Полоска уровня звука. Стоит над кнопками во всю оставшуюся ширину.
 pub fn levelBar() Rect {
     const x = levelCaption().right();
-    return .{ .x = x, .y = 58, .w = width - x - 12, .h = 10 };
+    return .{ .x = x, .y = 58, .w = width - x - 12 - 34, .h = 10 };
+}
+
+/// Кнопка «видеть себя»: круг с камерой на экране во время записи.
+pub fn webButton() Rect {
+    return .{ .x = width - 12 - 26, .y = 50, .w = 26, .h = 22 };
 }
 
 /// Где написано «кадров … потерь …».

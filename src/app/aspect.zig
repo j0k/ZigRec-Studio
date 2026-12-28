@@ -100,12 +100,47 @@ pub const sizes = [_]Choice{
     .{ .mode = .fixed, .w = 854, .h = 480 },
 };
 
+/// Размеры для телефона: вертикальные кадры, как в сторис и рилс.
+/// Вертикальные кадры под этот монитор: высокий край равен высоте экрана,
+/// широкий — по пропорции. Такой кадр гарантированно помещается и может
+/// быть записан: выбирать 1080×1920 на экране 1080p бессмысленно.
+pub const phone_ratios = [_]struct { w: u32, h: u32 }{
+    .{ .w = 9, .h = 16 },
+    .{ .w = 4, .h = 5 },
+    .{ .w = 3, .h = 4 },
+    .{ .w = 1, .h = 1 },
+};
+
+/// Заполнить `out` размерами для телефона, которые влезают в экран.
+pub fn phoneSizes(screen_w: u32, screen_h: u32, out: *[phone_ratios.len]Choice) usize {
+    var n: usize = 0;
+    for (phone_ratios) |r| {
+        if (screen_w < 32 or screen_h < 32) break;
+        var h = even(screen_h);
+        var w = even(@as(u32, @intCast(@as(u64, h) * r.w / r.h)));
+        if (w < 32) w = 32;
+        if (w > screen_w) {
+            w = even(screen_w);
+            h = even(@as(u32, @intCast(@as(u64, w) * r.h / r.w)));
+            if (h > screen_h) h = even(screen_h);
+        }
+        out[n] = .{ .mode = .fixed, .w = w, .h = h };
+        n += 1;
+    }
+    return n;
+}
+
 /// Соотношения сторон. Вертикальное 9:16 — для телефона, и оно не редкость.
 pub const ratios = [_]Choice{
     .{ .mode = .ratio, .w = 16, .h = 9 },
     .{ .mode = .ratio, .w = 4, .h = 3 },
     .{ .mode = .ratio, .w = 1, .h = 1 },
     .{ .mode = .ratio, .w = 9, .h = 16 },
+    // Вертикальные, как в телефоне: сторис, рилс, портрет.
+    .{ .mode = .ratio, .w = 4, .h = 5 },
+    .{ .mode = .ratio, .w = 3, .h = 4 },
+    .{ .mode = .ratio, .w = 2, .h = 3 },
+    .{ .mode = .ratio, .w = 21, .h = 9 },
 };
 
 /// Прижать к чётному вниз: кодировщику нужны пары точек.
@@ -171,8 +206,13 @@ pub fn apply(start_x: i32, start_y: i32, cur_x: i32, cur_y: i32, choice: Choice)
 pub fn cellAt(x_in_item: i32, item_w: i32, cells: usize) usize {
     if (cells == 0 or item_w <= 0) return 0;
     const x = std.math.clamp(x_in_item, 0, item_w - 1);
-    const which = @as(usize, @intCast(x)) * cells / @as(usize, @intCast(item_w));
-    return @min(which, cells - 1);
+    // Ячейка — это «последняя, чей левый край не правее точки».
+    // Считать через floor(x*cells/w) нельзя: двойное округление вниз
+    // съедает начало ячейки, и клик по нему попадает в соседнюю.
+    const w: usize = @intCast(item_w);
+    const xx: usize = @intCast(x + 1);
+    const which = @min((xx * cells + w - 1) / w, cells);
+    return which - 1;
 }
 
 /// Где начинается ячейка — для рисования.

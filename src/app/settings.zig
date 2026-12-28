@@ -18,6 +18,8 @@ const hotkey = @import("hotkey.zig");
 const lang = @import("../lang.zig");
 const listen_mod = @import("listen.zig");
 const devices_mod = @import("../sound/devices.zig");
+const camera_mod = @import("../capture/camera.zig");
+const bubble = @import("../capture/bubble.zig");
 const view_mod = @import("../edit/editor_view.zig");
 const c = win32.c;
 
@@ -71,6 +73,35 @@ pub const Settings = struct {
     /// Пусто — тот, что по умолчанию.
     mic_device: [devices_mod.max_id]u8 = @splat(0),
     mic_device_len: usize = 0,
+
+    /// Веб-камера в кружке (#196). По умолчанию выключена: запись экрана
+    /// не должна сама включать камеру.
+    cam_on: bool = false,
+    /// Какая камера: symbolic link устройства. Пусто — первая рабочая.
+    cam_device: [camera_mod.max_id]u8 = @splat(0),
+    cam_device_len: usize = 0,
+    /// Размер круга — процент высоты кадра.
+    cam_size: u8 = bubble.default_size_pct,
+    /// Отступ круга от краёв — тоже процент высоты.
+    cam_margin: u8 = bubble.default_margin_pct,
+    /// В каком углу круг.
+    cam_corner: bubble.Corner = .bottom_right,
+    /// Зеркалить картинку по горизонтали.
+    cam_mirror: bool = true,
+    /// Толщина светлой обводки в точках.
+    cam_border: u8 = @intCast(bubble.default_border),
+    /// Разрешение камеры: ширину и высоту просим у устройства. Ноль —
+    /// «авто»: камера отдаёт разумную середину, пропорции её собственные.
+    cam_w: u16 = 0,
+    cam_h: u16 = 0,
+    /// Где стоит кружок: тысячные доли ширины и высоты области кадра.
+    /// Минус — не двигали, место считается по углу. Доли, а не точки, —
+    /// потому что «поставил здесь» должно остаться верным и для всего
+    /// экрана, и для маленькой области.
+    cam_fx: i32 = -1,
+    cam_fy: i32 = -1,
+    /// Показывать черновик кадра (окно с экраном и кругом).
+    cam_preview: bool = true,
     /// Поднимать сервер сразу при запуске окна.
     serve_at_start: bool = false,
 
@@ -198,6 +229,60 @@ pub const Settings = struct {
         @memcpy(self.mic_device[0..self.mic_device_len], clean[0..self.mic_device_len]);
     }
 
+    /// Какая камера выбрана. Пусто — первая, которая даёт кадры.
+    pub fn camDevice(self: *const Settings) []const u8 {
+        return self.cam_device[0..self.cam_device_len];
+    }
+
+    pub fn setCamDevice(self: *Settings, id: []const u8) void {
+        const clean = std.mem.trim(u8, id, " \t");
+        self.cam_device_len = @min(clean.len, self.cam_device.len);
+        @memcpy(self.cam_device[0..self.cam_device_len], clean[0..self.cam_device_len]);
+    }
+
+    /// Размер круга: проценты за пределами разумного подрезаются, а не
+    /// отбрасываются — испорченная строка не должна отнимать кружок.
+    pub fn setCamSize(self: *Settings, text: []const u8) void {
+        const value = std.fmt.parseInt(u8, std.mem.trim(u8, text, " \t"), 10) catch return;
+        self.cam_size = std.math.clamp(value, 5, bubble.max_size_pct);
+    }
+
+    pub fn setCamMargin(self: *Settings, text: []const u8) void {
+        const value = std.fmt.parseInt(u8, std.mem.trim(u8, text, " \t"), 10) catch return;
+        self.cam_margin = std.math.clamp(value, 0, 20);
+    }
+
+    pub fn setCamBorder(self: *Settings, text: []const u8) void {
+        const value = std.fmt.parseInt(u8, std.mem.trim(u8, text, " \t"), 10) catch return;
+        self.cam_border = std.math.clamp(value, 0, 12);
+    }
+
+    pub fn setCamCorner(self: *Settings, text: []const u8) void {
+        if (bubble.Corner.parse(std.mem.trim(u8, text, " \t"))) |corner| self.cam_corner = corner;
+    }
+
+    /// Разрешение камеры: `1280x720` или `авто`. Ноль в обоих полях —
+    /// авто; кривая строка оставляет прежнее значение, как и у размера.
+    pub fn setCamRes(self: *Settings, text: []const u8) void {
+        const clean = std.mem.trim(u8, text, " \t");
+        if (clean.len == 0 or std.mem.eql(u8, clean, "авто") or std.mem.eql(u8, clean, "auto")) {
+            self.cam_w = 0;
+            self.cam_h = 0;
+            return;
+        }
+        const sep = std.mem.indexOfScalar(u8, clean, 'x') orelse return;
+        const w = std.fmt.parseInt(u16, clean[0..sep], 10) catch return;
+        const h = std.fmt.parseInt(u16, clean[sep + 1 ..], 10) catch return;
+        if (w < 16 or h < 16) return;
+        self.cam_w = w;
+        self.cam_h = h;
+    }
+
+    pub fn camResText(self: *const Settings, buf: []u8) []const u8 {
+        if (self.cam_w == 0 or self.cam_h == 0) return "авто";
+        return std.fmt.bufPrint(buf, "{d}x{d}", .{ self.cam_w, self.cam_h }) catch "авто";
+    }
+
     pub fn listenAddress(self: *const Settings) []const u8 {
         if (self.listen_addr_len == 0) return listen_mod.default_text;
         return self.listen_addr[0..self.listen_addr_len];
@@ -293,6 +378,18 @@ pub fn write(s: *const Settings, w: *std.Io.Writer) !void {
     try w.print("port {d}\n", .{s.port});
     try w.print("listen {s}\n", .{s.listenAddress()});
     try w.print("micdev {s}\n", .{s.micDevice()});
+    try w.print("camon {d}\n", .{@intFromBool(s.cam_on)});
+    try w.print("camdev {s}\n", .{s.camDevice()});
+    try w.print("camsize {d}\n", .{s.cam_size});
+    try w.print("camcorner {s}\n", .{s.cam_corner.code()});
+    try w.print("cammargin {d}\n", .{s.cam_margin});
+    try w.print("cammirror {d}\n", .{@intFromBool(s.cam_mirror)});
+    try w.print("camborder {d}\n", .{s.cam_border});
+    var res_buf: [24]u8 = undefined;
+    try w.print("camres {s}\n", .{s.camResText(&res_buf)});
+    try w.print("camfx {d}\n", .{s.cam_fx});
+    try w.print("camfy {d}\n", .{s.cam_fy});
+    try w.print("campreview {d}\n", .{@intFromBool(s.cam_preview)});
     try w.print("boost {d}\n", .{@intFromBool(s.boost())});
     try w.print("follow {d}\n", .{@intFromBool(s.follow_cursor)});
     try w.print("lang {s}\n", .{s.language.code()});
@@ -350,6 +447,28 @@ pub fn read(data: []const u8) Error!Settings {
             _ = out.setListenAddress(rest);
         } else if (std.mem.eql(u8, word, "micdev")) {
             out.setMicDevice(rest);
+        } else if (std.mem.eql(u8, word, "camon")) {
+            out.cam_on = std.mem.eql(u8, rest, "1");
+        } else if (std.mem.eql(u8, word, "camdev")) {
+            out.setCamDevice(rest);
+        } else if (std.mem.eql(u8, word, "camsize")) {
+            out.setCamSize(rest);
+        } else if (std.mem.eql(u8, word, "camcorner")) {
+            out.setCamCorner(rest);
+        } else if (std.mem.eql(u8, word, "cammargin")) {
+            out.setCamMargin(rest);
+        } else if (std.mem.eql(u8, word, "cammirror")) {
+            out.cam_mirror = std.mem.eql(u8, rest, "1");
+        } else if (std.mem.eql(u8, word, "camborder")) {
+            out.setCamBorder(rest);
+        } else if (std.mem.eql(u8, word, "camres")) {
+            out.setCamRes(rest);
+        } else if (std.mem.eql(u8, word, "camfx")) {
+            out.cam_fx = std.fmt.parseInt(i32, std.mem.trim(u8, rest, " \t"), 10) catch out.cam_fx;
+        } else if (std.mem.eql(u8, word, "camfy")) {
+            out.cam_fy = std.fmt.parseInt(i32, std.mem.trim(u8, rest, " \t"), 10) catch out.cam_fy;
+        } else if (std.mem.eql(u8, word, "campreview")) {
+            out.cam_preview = std.mem.eql(u8, rest, "1");
         } else if (std.mem.eql(u8, word, "port")) {
             _ = out.setPort(rest);
         } else if (std.mem.eql(u8, word, "serve")) {
@@ -465,6 +584,75 @@ test "записанное читается обратно" {
     try std.testing.expectEqualStrings("Ctrl+Alt+F8", back.areaKey());
     try std.testing.expect(back.serve_at_start);
     try std.testing.expect(back.keep_in_tray);
+}
+
+test "камера в кружке запоминается и читается обратно" {
+    var s = Settings.init();
+    s.cam_on = true;
+    s.setCamDevice("\\\\?\\usb#vid_1bcf&pid_2284&mi_00#6&e62743&0&0000");
+    s.setCamSize("28");
+    s.setCamCorner("tl");
+    s.setCamMargin("6");
+    s.cam_mirror = false;
+    s.setCamBorder("5");
+    s.setCamRes("1280x720");
+
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try write(&s, &w);
+    const back = try read(w.buffered());
+
+    try std.testing.expect(back.cam_on);
+    try std.testing.expectEqualStrings("\\\\?\\usb#vid_1bcf&pid_2284&mi_00#6&e62743&0&0000", back.camDevice());
+    try std.testing.expectEqual(@as(u8, 28), back.cam_size);
+    try std.testing.expectEqual(bubble.Corner.top_left, back.cam_corner);
+    try std.testing.expectEqual(@as(u8, 6), back.cam_margin);
+    try std.testing.expect(!back.cam_mirror);
+    try std.testing.expectEqual(@as(u8, 5), back.cam_border);
+    try std.testing.expectEqual(@as(u16, 1280), back.cam_w);
+    try std.testing.expectEqual(@as(u16, 720), back.cam_h);
+}
+
+test "разрешение камеры: авто и мусор не превращаются в размер" {
+    var s = Settings.init();
+    s.setCamRes("1920x1080");
+    try std.testing.expectEqual(@as(u16, 1920), s.cam_w);
+    s.setCamRes("авто");
+    try std.testing.expectEqual(@as(u16, 0), s.cam_w);
+    try std.testing.expectEqual(@as(u16, 0), s.cam_h);
+    s.setCamRes("1280x720");
+    s.setCamRes("какой-то");
+    try std.testing.expectEqual(@as(u16, 1280), s.cam_w);
+    s.setCamRes("0x0");
+    try std.testing.expectEqual(@as(u16, 1280), s.cam_w);
+
+    var buf: [24]u8 = undefined;
+    try std.testing.expectEqualStrings("1280x720", s.camResText(&buf));
+    s.setCamRes("авто");
+    try std.testing.expectEqualStrings("авто", s.camResText(&buf));
+}
+
+test "старый файл без камеры даёт кружок по умолчанию, а не мусор" {
+    const back = try read("zigrec-settings 1\r\nport 15599\r\n");
+    try std.testing.expect(!back.cam_on);
+    try std.testing.expectEqualStrings("", back.camDevice());
+    try std.testing.expectEqual(@as(u8, bubble.default_size_pct), back.cam_size);
+    try std.testing.expectEqual(bubble.Corner.bottom_right, back.cam_corner);
+    try std.testing.expect(back.cam_mirror);
+}
+
+test "испорченный размер круга не отнимает кружок" {
+    var s = Settings.init();
+    s.setCamSize("какой-то");
+    try std.testing.expectEqual(@as(u8, bubble.default_size_pct), s.cam_size);
+    s.setCamSize("99");
+    try std.testing.expectEqual(@as(u8, 99), s.cam_size);
+    // Число, которое вообще не влезает в байт, — не «сто процентов»,
+    // а мусор: его не берём и оставляем прежнее значение.
+    s.setCamSize("999");
+    try std.testing.expectEqual(@as(u8, 99), s.cam_size);
+    s.setCamSize("0");
+    try std.testing.expectEqual(@as(u8, 5), s.cam_size);
 }
 
 test "размер кадра виден по умолчанию, минимализм выключает" {

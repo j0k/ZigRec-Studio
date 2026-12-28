@@ -23,6 +23,8 @@ const lang = @import("../lang.zig");
 pub const Press = enum(usize) {
     stop = 1,
     pause = 2,
+    /// Показать или спрятать круг с собой на экране.
+    web = 3,
 };
 
 /// Сообщение окну записи: на пульте нажали кнопку.
@@ -31,6 +33,8 @@ pub const wm_remote = c.WM_APP + 5;
 const class_name = "ZigRecRemote";
 
 var hwnd: c.HWND = null;
+/// Круг «себя» сейчас на экране: по этому горит кнопка камеры.
+var web_live: bool = true;
 /// Кому докладывать о нажатиях.
 var owner: c.HWND = null;
 /// За ручку взялись и тащат пульт. Пока это так, на ручке горит подсказка:
@@ -167,7 +171,8 @@ pub fn inFrame() bool {
 }
 
 /// Обновить показания. Зовётся окном записи по своему таймеру.
-pub fn update(elapsed_ns: u64, frames: u64, dropped: u64, area_w: u32, area_h: u32, paused: bool, level: f32) void {
+pub fn update(elapsed_ns: u64, frames: u64, dropped: u64, area_w: u32, area_h: u32, paused: bool, level: f32, web_on: bool) void {
+    web_live = web_on;
     if (hwnd == null) return;
     shown.elapsed_ns = elapsed_ns;
     shown.frames = frames;
@@ -198,6 +203,10 @@ fn wndProc(window: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.wi
             }
             if (hit(pauseRect(), x, y)) {
                 tell(.pause);
+                return 0;
+            }
+            if (hit(winRect(remote.webButton()), x, y)) {
+                tell(.web);
                 return 0;
             }
             if (remote.gripHolds(x, y)) {
@@ -347,6 +356,11 @@ fn paint(dc: c.HDC, w: i32, h: i32) void {
         // Полоска уровня: видно, что звук идёт, не вслушиваясь.
         const cap = remote.levelCaption();
         text(dc, cap.x, cap.y, lang.t("звук"), 0x00808080);
+        // Кнопка «видеть себя»: пиктограмма камеры, горит — круг на экране.
+        const wb = remote.webButton();
+        fill(dc, .{ .left = wb.x, .top = wb.y, .right = wb.right(), .bottom = wb.bottom() }, if (web_live) 0x00405040 else 0x00383838);
+        fill(dc, .{ .left = wb.x + 6, .top = wb.y + 7, .right = wb.x + 17, .bottom = wb.y + 15 }, if (web_live) 0x00FFFFFF else 0x00909090);
+        fill(dc, .{ .left = wb.x + 9, .top = wb.y + 9, .right = wb.x + 13, .bottom = wb.y + 13 }, if (web_live) 0x00405040 else 0x00383838);
         const bar = remote.levelBar();
         const lit: i32 = @intFromFloat(@min(shown.level, 1.0) * @as(f32, @floatFromInt(bar.w)));
         fill(dc, winRect(bar), 0x00202020);

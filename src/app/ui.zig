@@ -26,6 +26,10 @@ const frame_overlay = @import("../capture/frame_overlay.zig");
 const rec_dot = @import("../capture/rec_dot.zig");
 const mic = @import("../sound/mic.zig");
 const devices = @import("../sound/devices.zig");
+const camera = @import("../capture/camera.zig");
+const bubble = @import("../capture/bubble.zig");
+const cam_preview = @import("../capture/cam_preview.zig");
+const live_bubble = @import("../capture/live_bubble.zig");
 const probe_mod = @import("../sound/probe.zig");
 const play = @import("../sound/play.zig");
 const sound_track = @import("../sound/track.zig");
@@ -75,6 +79,8 @@ const id_open = 106;
 /// местах, и однажды они разошлись бы.
 const id_fmt_free = 360;
 const id_fmt_size0 = 361;
+/// Пункты «для телефона»: отдельная секция после размеров экрана.
+const id_fmt_mobile0 = 391;
 const id_fmt_ratio0 = 371;
 /// Размеры, посчитанные от самого экрана: целиком, половина, четверть.
 const id_fmt_screen0 = 381;
@@ -111,6 +117,17 @@ const id_server_help = 113;
 const id_server_addr = 115;
 /// «Редактировать»: последняя запись — сразу в редактор дорожек.
 const id_edit_last = 120;
+/// Кружок с камеры (#196): галочка, камера, угол, размер, зеркало.
+const id_cam = 121;
+const id_cam_dev = 122;
+const id_cam_corner = 123;
+const id_cam_size = 124;
+const id_cam_mirror = 125;
+const id_cam_res = 126;
+const id_cam_preview = 127;
+const id_cam_x = 128;
+const id_cam_y = 129;
+const id_cam_unit = 130;
 
 // Пункты меню. Отдельный ряд номеров, чтобы не путать их с кнопками.
 const id_menu_open_dir = 300;
@@ -420,6 +437,33 @@ const App = struct {
     btn_probe: c.HWND = null,
     mic_list: [devices.max_devices]devices.Device = @splat(.{}),
     mic_count: usize = 0,
+    /// Кружок с камеры (#196): галочка, список камер, угол, размер, зеркало.
+    chk_cam: c.HWND = null,
+    cb_cam: c.HWND = null,
+    cb_cam_corner: c.HWND = null,
+    sl_cam_size: c.HWND = null,
+    lbl_cam_size: c.HWND = null,
+    lbl_cam_pct: c.HWND = null,
+    chk_cam_mirror: c.HWND = null,
+    chk_cam_preview: c.HWND = null,
+    lbl_cam_hint: c.HWND = null,
+    ed_cam_x: c.HWND = null,
+    ed_cam_y: c.HWND = null,
+    cb_cam_unit: c.HWND = null,
+    lbl_cam_pos: c.HWND = null,
+    /// Показывать позицию в точках кадра или в процентах.
+    cam_px: bool = false,
+    /// Круг «себя» спрятан кнопкой на пульте: в файл это не влияет.
+    web_off: bool = false,
+    cb_cam_res: c.HWND = null,
+    cam_modes: [camera.max_modes]camera.Mode = @splat(.{ .width = 0, .height = 0 }),
+    cam_mode_count: usize = 0,
+    cam_list: [camera.max_devices]camera.Device = @splat(.{}),
+    cam_count: usize = 0,
+    /// Кадр камеры для окна-кружка на экране во время записи.
+    self_buf: ?[]u8 = null,
+    /// Что снимаем сейчас — экранные координаты: по ним ставится кружок.
+    rec_src: Rect = .{ .width = 0, .height = 0 },
     probe: probe_mod.Probe = .{},
     probe_track: ?*sound_track.Track = null,
     probe_samples: std.ArrayList(i16) = .empty,
@@ -593,6 +637,7 @@ const tbm_getpos = c.WM_USER + 0;
 const tbm_setpos = c.WM_USER + 5;
 const tbm_setrange = c.WM_USER + 6;
 const tbm_setpagesize = c.WM_USER + 21;
+const tbm_setlinesize = c.WM_USER + 4;
 /// Ползунок с делениями под ним.
 const tbs_autoticks = 0x0001;
 
@@ -719,6 +764,117 @@ fn stepSlider(parent: c.HWND, id: c_int, x: i32, y: i32, w: i32, h: i32, steps: 
     return hwnd;
 }
 
+/// Маленькое поле для числа: левый верхний угол кружка в точках или процентах.
+fn smallEdit(parent: c.HWND, id: c_int, x: i32, y: i32, w: i32) c.HWND {
+    const hwnd = c.CreateWindowExW(
+        c.WS_EX_CLIENTEDGE,
+        wide("EDIT"),
+        wide(""),
+        c.WS_CHILD | c.WS_VISIBLE | c.WS_TABSTOP | c.ES_NUMBER | c.ES_RIGHT,
+        x,
+        y,
+        w,
+        24,
+        parent,
+        null,
+        @ptrCast(c.GetModuleHandleW(null)),
+        null,
+    );
+    _ = c.SetWindowLongPtrW(hwnd, gwlp_id, id);
+    applyFont(hwnd);
+    return hwnd;
+}
+
+/// Показать позицию кружка в выбранных единицах.
+fn showCamPos() void {
+    const r = previewRect();
+    const d = bubble.diameterFor(r.width, r.height, app.prefs.cam_size);
+    const at = if (app.prefs.cam_fx >= 0)
+        bubble.Placement{
+            .x = @divTrunc(app.prefs.cam_fx * @as(i32, @intCast(r.width)), 1000),
+            .y = @divTrunc(app.prefs.cam_fy * @as(i32, @intCast(r.height)), 1000),
+            .diameter = d,
+        }
+    else
+        bubble.layout(r.width, r.height, app.prefs.cam_size, app.prefs.cam_margin, app.prefs.cam_corner);
+    var buf: [16]u8 = undefined;
+    if (app.cam_px) {
+        setText(app.ed_cam_x, std.fmt.bufPrint(&buf, "{d}", .{at.x}) catch "");
+        setText(app.ed_cam_y, std.fmt.bufPrint(&buf, "{d}", .{at.y}) catch "");
+    } else {
+        const px = @divTrunc(at.x * 1000, @as(i32, @intCast(r.width)));
+        const py = @divTrunc(at.y * 1000, @as(i32, @intCast(r.height)));
+        setText(app.ed_cam_x, std.fmt.bufPrint(&buf, "{d}", .{@divTrunc(px, 10)}) catch "");
+        setText(app.ed_cam_y, std.fmt.bufPrint(&buf, "{d}", .{@divTrunc(py, 10)}) catch "");
+    }
+}
+
+/// Взяли число из полей: перевести в доли и поставить кружок туда.
+fn applyCamPos() void {
+    const r = previewRect();
+    if (r.width == 0) return;
+    var buf: [16]u8 = undefined;
+    const x_text = getText(app.ed_cam_x, &buf);
+    const x = std.fmt.parseInt(i32, x_text, 10) catch return;
+    var buf2: [16]u8 = undefined;
+    const y_text = getText(app.ed_cam_y, &buf2);
+    const y = std.fmt.parseInt(i32, y_text, 10) catch return;
+
+    const fx = if (app.cam_px)
+        @divTrunc(x * 1000, @as(i32, @intCast(r.width)))
+    else
+        x * 10;
+    const fy = if (app.cam_px)
+        @divTrunc(y * 1000, @as(i32, @intCast(r.height)))
+    else
+        y * 10;
+    app.prefs.cam_fx = std.math.clamp(fx, 0, 1000);
+    app.prefs.cam_fy = std.math.clamp(fy, 0, 1000);
+    _ = settings_mod.save(&app.prefs, app.home);
+    syncCamPreview();
+}
+
+/// Текст поля в буфер вызывающего.
+fn getText(h: c.HWND, buf: []u8) []const u8 {
+    var wide_buf: [32]u16 = undefined;
+    const n = c.GetWindowTextW(h, @ptrCast(&wide_buf), @intCast(wide_buf.len));
+    if (n <= 0) return "";
+    var out: [64]u8 = undefined;
+    const len = std.unicode.utf16LeToUtf8(&out, wide_buf[0..@intCast(n)]) catch return "";
+    @memcpy(buf[0..len], out[0..len]);
+    return buf[0..len];
+}
+
+/// Ползунок диапазона «от и до» с шагом в единицу: размер кружка, где/// каждая единица — процент высоты кадра.
+fn rangeSlider(parent: c.HWND, id: c_int, x: i32, y: i32, w: i32, h: i32, from_: i32, to: i32) c.HWND {
+    var icc = std.mem.zeroes(c.INITCOMMONCONTROLSEX);
+    icc.dwSize = @sizeOf(c.INITCOMMONCONTROLSEX);
+    icc.dwICC = c.ICC_BAR_CLASSES;
+    _ = c.InitCommonControlsEx(&icc);
+
+    const hwnd = c.CreateWindowExW(
+        0,
+        wide("msctls_trackbar32"),
+        wide(""),
+        c.WS_CHILD | c.WS_TABSTOP | tbs_autoticks,
+        x,
+        y,
+        w,
+        h,
+        parent,
+        null,
+        @ptrCast(c.GetModuleHandleW(null)),
+        null,
+    );
+    _ = c.SendMessageW(hwnd, tbm_setrange, 1, (@as(c.LPARAM, to) << 16) | @as(c.LPARAM, @intCast(from_)));
+    _ = c.SendMessageW(hwnd, tbm_setpagesize, 0, 1);
+    _ = c.SendMessageW(hwnd, tbm_setlinesize, 0, 1);
+    _ = c.SendMessageW(hwnd, tbm_setpos, 1, from_);
+    _ = c.SetWindowLongPtrW(hwnd, gwlp_id, id);
+    applyFont(hwnd);
+    return hwnd;
+}
+
 /// Показать ползунки спектрограммы или спрятать их вместе с усилением.
 fn showSpecSliders() void {
     const on = app.wave_view == .spectrogram and app.sound_on;
@@ -785,6 +941,21 @@ fn layoutStretchy(hwnd: c.HWND) void {
         // Кнопки без своих полей берём по номеру.
         .{ .h = c.GetDlgItem(app.hwnd, id_server_help), .x = 478 + grew_w, .y = 432, .w = 28, .hi = 24 },
         .{ .h = c.GetDlgItem(app.hwnd, id_editor), .x = 14, .y = 470, .w = 190, .hi = 30 },
+        // Кружок с камеры: два своих ряда под редактором.
+        .{ .h = app.chk_cam, .x = 14, .y = 506, .w = 150, .hi = 24 },
+        .{ .h = app.cb_cam, .x = 170, .y = 502, .w = 240, .hi = 200 },
+        .{ .h = app.cb_cam_corner, .x = 416, .y = 502, .w = 94, .hi = 200 },
+        .{ .h = app.lbl_cam_size, .x = 14, .y = 538, .w = 52, .hi = 20 },
+        .{ .h = c.GetDlgItem(app.hwnd, id_cam_size), .x = 70, .y = 532, .w = 140, .hi = 30 },
+        .{ .h = app.lbl_cam_pct, .x = 216, .y = 538, .w = 40, .hi = 20 },
+        .{ .h = app.chk_cam_mirror, .x = 258, .y = 536, .w = 90, .hi = 24 },
+        .{ .h = app.cb_cam_res, .x = 354, .y = 530, .w = 162, .hi = 200 },
+        .{ .h = app.chk_cam_preview, .x = 14, .y = 562, .w = 156, .hi = 24 },
+        .{ .h = app.lbl_cam_hint, .x = 176, .y = 566, .w = 338, .hi = 20 },
+        .{ .h = app.ed_cam_x, .x = 76, .y = 592, .w = 52, .hi = 24 },
+        .{ .h = app.ed_cam_y, .x = 132, .y = 592, .w = 52, .hi = 24 },
+        .{ .h = app.cb_cam_unit, .x = 188, .y = 590, .w = 86, .hi = 200 },
+        .{ .h = app.lbl_cam_pos, .x = 14, .y = 596, .w = 58, .hi = 20 },
     };
     for (below) |item| {
         if (item.h) |h| _ = c.MoveWindow(h, item.x, item.y + grew_h, item.w, item.hi, 1);
@@ -852,6 +1023,18 @@ fn startRecording() void {
     app.settings.system_sound = app.system_on;
     app.settings.separate_sound = app.separate_on;
     app.settings.setMicDevice(app.prefs.micDevice());
+    // Кружок с камеры: камера одна на запись, выбор — из настроек.
+    app.settings.camera = app.prefs.cam_on;
+    app.settings.setCamDevice(app.prefs.camDevice());
+    app.settings.cam_size = app.prefs.cam_size;
+    app.settings.cam_margin = app.prefs.cam_margin;
+    app.settings.cam_corner = app.prefs.cam_corner;
+    app.settings.cam_mirror = app.prefs.cam_mirror;
+    app.settings.cam_border = app.prefs.cam_border;
+    app.settings.cam_w = app.prefs.cam_w;
+    app.settings.cam_h = app.prefs.cam_h;
+    app.settings.cam_fx = app.prefs.cam_fx;
+    app.settings.cam_fy = app.prefs.cam_fy;
     // Автопанорама — из настроек или из просьбы MCP на эту запись.
     app.settings.follow = app.prefs.follow_cursor or app.follow_once;
     app.follow_once = false;
@@ -884,8 +1067,15 @@ fn startRecording() void {
     app.once_clicks = null;
     app.once_backend = null;
     app.recording_fps = use.fps;
+    // Превью — до захвата: иначе оно попадёт в первый кадр, а камера
+    // окажется занята дважды. Закрытие не ждёт камеру: движок сам
+    // дождётся, когда она освободится.
+    cam_preview.close();
+    app.rec_src = chosenRect() orelse recordScreen();
+    app.self_buf = app.allocator.alloc(u8, 1920 * 1080 * 4) catch null;
     app.rec.start(path, src, use) catch |err| {
         setText(app.status, errors.explain(err));
+        syncCamPreview();
         return;
     };
     app.counter += 1;
@@ -925,9 +1115,14 @@ fn stopRecording() void {
     app.rec.requestStop();
     pumpUntilIdle();
     app.rec.reap();
+    live_bubble.hide();
+    if (app.self_buf) |b| app.allocator.free(b);
+    app.self_buf = null;
+    // Запись закончилась — камера снова свободна, превью возвращается.
+    syncCamPreview();
     _ = c.KillTimer(app.hwnd, timer_frame);
     app.stop_at_ns = 0;
-    setText(app.btn_record, lang.t("Записать экран"));
+    setText(app.btn_record, recordLabel());
     setText(app.btn_pause, lang.t("Пауза"));
     _ = c.EnableWindow(app.btn_record, 1);
     _ = c.EnableWindow(app.btn_area_rec, 1);
@@ -1138,6 +1333,8 @@ fn updateStatus() void {
     const probe_text = app.probe.status(&probe_buf, win32.nowNs());
     setText(app.status, if (probe_text.len > 0) probe_text else text);
     setText(app.btn_pause, if (p.state == .paused) lang.t("Продолжить") else lang.t("Пауза"));
+    // Источник могли сменить — кнопка должна называть то, что запишет.
+    syncRecordLabel();
     updateTrayTip(p, secs);
     // Пульт показывает то же, что и окно: одно состояние, два места.
     remote_win.update(
@@ -1149,6 +1346,8 @@ fn updateStatus() void {
         if (app.prefs.sizeVisible()) p.area.height else 0,
         p.state == .paused,
         if (app.sound_on) app.microphone.ring.level().peak else -1,
+        // Круг «себя» на экране? По этому горит кнопка камеры на пульте.
+        app.settings.camera and !app.web_off,
     );
 
     // Значки на кнопках зависят от состояния записи. Когда запись кончилась
@@ -1173,16 +1372,65 @@ fn updateStatus() void {
 
     // Кнопка вернулась в исходное, если запись кончилась сама.
     if (p.state == .idle) {
-        setText(app.btn_record, lang.t("Записать экран"));
+        setText(app.btn_record, recordLabel());
         _ = c.EnableWindow(app.btn_pause, 0);
     }
+}
+
+/// Кружок «себя» на экране во время записи.
+///
+/// Окно исключено из захвата, поэтому в файл оно не попадает — в файле
+/// круг рисует движок. Здесь важно только одно: видеть лицо там, где оно
+/// окажется в записи.
+fn syncLiveBubble() void {
+    if (!app.rec.isBusy() or !app.settings.camera or app.web_off) {
+        live_bubble.hide();
+        return;
+    }
+    if (app.self_buf == null) return;
+    const view = app.rec.copySelfView(app.self_buf.?) orelse return;
+
+    const area = app.rec_src;
+    if (area.width == 0) return;
+    const at = bubble.layout(area.width, area.height, app.settings.cam_size, app.settings.cam_margin, app.settings.cam_corner);
+    var x = at.x;
+    var y = at.y;
+    if (app.settings.cam_fx >= 0 and app.settings.cam_fy >= 0) {
+        x = @divTrunc(app.settings.cam_fx * @as(i32, @intCast(area.width)), 1000);
+        y = @divTrunc(app.settings.cam_fy * @as(i32, @intCast(area.height)), 1000);
+    }
+    const d = bubble.diameterFor(area.width, area.height, app.settings.cam_size);
+    const max_x = @max(@as(i32, @intCast(area.width)) - @as(i32, @intCast(d)), 0);
+    const max_y = @max(@as(i32, @intCast(area.height)) - @as(i32, @intCast(d)), 0);
+    x = std.math.clamp(x, 0, max_x);
+    y = std.math.clamp(y, 0, max_y);
+    live_bubble.show(area.x + x, area.y + y, d, .{ .border = app.settings.cam_border, .mirror = app.settings.cam_mirror });
+    live_bubble.update(view.pixels, view.w, view.h, view.stride);
+}
+
+/// Кнопка «Записать» называет то, что запишет: экран, область или окно.
+fn recordLabel() []const u8 {
+    if (source.stillThere(app.window_handle)) return lang.t("Записать окно");
+    if (app.area != null) return lang.t("Записать область");
+    return lang.t("Записать экран");
+}
+
+var last_record_label: []const u8 = "";
+
+/// Переписать подпись только когда она правда изменилась: `SetWindowText`
+/// на каждой тике строки состояния — лишняя перерисовка кнопки.
+fn syncRecordLabel() void {
+    const text = recordLabel();
+    if (std.mem.eql(u8, text, last_record_label)) return;
+    last_record_label = text;
+    setText(app.btn_record, text);
 }
 
 /// Размер рабочей части окна: ровно столько, сколько занимают органы
 /// управления, плюс поле по краям. Считается от самой нижней и самой
 /// правой кнопки — менять его надо, когда двигаются они.
 const client_w: c_long = 524;
-const client_h: c_long = 514;
+const client_h: c_long = 634;
 /// WS_CLIPCHILDREN: окно не рисует там, где стоят его кнопки. Без этого
 /// фон ложится поверх них, и они перерисовываются следом — а на окне,
 /// которое обновляется по таймеру, это видно как мигание.
@@ -1200,7 +1448,7 @@ const main_style: c.DWORD = c.WS_OVERLAPPED | c.WS_CAPTION | c.WS_SYSMENU |
 /// Меньше них окно не сжимается: подписи начали бы налезать друг на друга,
 /// а это ровно то, за чем следит стенд `ui-smoke`.
 pub const base_w: i32 = 524;
-pub const base_h: i32 = 514;
+pub const base_h: i32 = 634;
 
 /// Насколько окно шире своего обычного размера.
 ///
@@ -3261,6 +3509,138 @@ fn showListenPicker(hwnd: c.HWND) void {
 
 // ------------------------------------------------------ микрофон и проба (#22)
 
+/// Где будет круг в превью: прямоугольник нынешнего источника на столе.
+fn previewRect() Rect {
+    if (chosenRect()) |a| return a;
+    return recordScreen();
+}
+
+/// Показать или спрятать черновик кадра. Открытие — идемпотентное:
+/// вызывается и по таймеру, и от каждой настройки, а окно само решает,
+/// что ему менять, а что и так уже стоит.
+fn syncCamPreview() void {
+    if (!app.prefs.cam_on or !app.prefs.cam_preview or app.rec.isBusy()) {
+        cam_preview.close();
+        return;
+    }
+    cam_preview.open(app.hwnd, .{
+        .title = lang.t("ZigRec - превью"),
+        .area = previewRect(),
+        .device_id = app.prefs.camDevice(),
+        .cam_w = app.prefs.cam_w,
+        .cam_h = app.prefs.cam_h,
+        .size_pct = app.prefs.cam_size,
+        .margin_pct = app.prefs.cam_margin,
+        .corner = app.prefs.cam_corner,
+        .mirror = app.prefs.cam_mirror,
+        .border = app.prefs.cam_border,
+        .fx = app.prefs.cam_fx,
+        .fy = app.prefs.cam_fy,
+    });
+}
+
+/// Заполнить список разрешений выбранной камеры. Первый пункт — «авто»:
+/// устройство само отдаёт разумную середину, и это годный выбор.
+fn fillCamResList() void {
+    app.cam_mode_count = camera.modesOf(app.prefs.camDevice(), &app.cam_modes).len;
+    _ = c.SendMessageW(app.cb_cam_res, c.CB_RESETCONTENT, 0, 0);
+    addItem(app.cb_cam_res, lang.t("авто"));
+    var buf: [24]u8 = undefined;
+    var chosen: usize = 0;
+    for (app.cam_modes[0..app.cam_mode_count], 0..) |mode, i| {
+        const text = std.fmt.bufPrint(&buf, "{d}×{d}", .{ mode.width, mode.height }) catch "";
+        addItem(app.cb_cam_res, text);
+        if (mode.width == app.prefs.cam_w and mode.height == app.prefs.cam_h) chosen = i + 1;
+    }
+    _ = c.SendMessageW(app.cb_cam_res, c.CB_SETCURSEL, @intCast(chosen), 0);
+}
+
+/// Выбрали разрешение камеры: запомнить. Ноль в обоих полях — «авто».
+fn onCamResChosen() void {
+    const sel = c.SendMessageW(app.cb_cam_res, c.CB_GETCURSEL, 0, 0);
+    if (sel >= 1 and @as(usize, @intCast(sel)) - 1 < app.cam_mode_count) {
+        const mode = app.cam_modes[@as(usize, @intCast(sel)) - 1];
+        app.prefs.cam_w = @intCast(mode.width);
+        app.prefs.cam_h = @intCast(mode.height);
+    } else {
+        app.prefs.cam_w = 0;
+        app.prefs.cam_h = 0;
+    }
+    if (!settings_mod.save(&app.prefs, app.home)) setText(app.status, lang.t("выбор камеры не сохранился: папка недоступна"));
+    syncCamPreview();
+}
+
+/// Номер угла в списке «Угол»: порядок тот же, что в `bubble.Corner`.
+fn cornerIndex(side: bubble.Corner) usize {
+    return switch (side) {
+        .bottom_right => 0,
+        .bottom_left => 1,
+        .top_right => 2,
+        .top_left => 3,
+    };
+}
+
+/// Заполнить список камер и показать запомненный выбор.
+fn fillCamList() void {
+    app.cam_count = camera.list(&app.cam_list).len;
+    _ = c.SendMessageW(app.cb_cam, c.CB_RESETCONTENT, 0, 0);
+    addItem(app.cb_cam, lang.t(camera.default_label));
+    for (app.cam_list[0..app.cam_count]) |*d| addItem(app.cb_cam, d.deviceName());
+    // Запомненной камеры нет — выбираем «по умолчанию», но настройку
+    // не стираем: камеру могли просто выдернуть и воткнуть обратно.
+    const chosen = camera.indexOf(app.cam_list[0..app.cam_count], app.prefs.camDevice());
+    _ = c.SendMessageW(app.cb_cam, c.CB_SETCURSEL, if (chosen) |i| i + 1 else 0, 0);
+    if (chosen == null and app.prefs.camDevice().len > 0) setText(app.status, lang.t(camera.missing_label));
+}
+
+/// Выбрали камеру: запомнить. Запись берёт её при следующем нажатии
+/// «Стоп/Запись» — менять камеру на середине значит подменить лицо.
+fn onCamChosen() void {
+    const sel = c.SendMessageW(app.cb_cam, c.CB_GETCURSEL, 0, 0);
+    const id: []const u8 = if (sel >= 1 and @as(usize, @intCast(sel)) - 1 < app.cam_count)
+        app.cam_list[@as(usize, @intCast(sel)) - 1].deviceId()
+    else
+        "";
+    app.prefs.setCamDevice(id);
+    if (!settings_mod.save(&app.prefs, app.home)) setText(app.status, lang.t("выбор камеры не сохранился: папка недоступна"));
+    // У каждой камеры свой список разрешений — перечитать его.
+    fillCamResList();
+    syncCamPreview();
+}
+
+/// Угол кружка: четыре положения, как в подкастах. Список короткий,
+/// поэтому порядок — тот же, что у `bubble.Corner`.
+fn onCamCornerChosen() void {
+    const sel = c.SendMessageW(app.cb_cam_corner, c.CB_GETCURSEL, 0, 0);
+    // Угол — это «поставь туда»: ручная позиция больше не главная.
+    app.prefs.cam_fx = -1;
+    app.prefs.cam_fy = -1;
+    app.prefs.cam_corner = switch (sel) {
+        0 => .bottom_right,
+        1 => .bottom_left,
+        2 => .top_right,
+        else => .top_left,
+    };
+    if (!settings_mod.save(&app.prefs, app.home)) setText(app.status, lang.t("выбор камеры не сохранился: папка недоступна"));
+    syncCamPreview();
+}
+
+/// Размер кружка: ползунок от пяти до ста процентов высоты кадра.
+fn onCamSizeMoved() void {
+    const pos = c.SendMessageW(app.sl_cam_size, tbm_getpos, 0, 0);
+    app.prefs.cam_size = @intCast(std.math.clamp(pos, 5, bubble.max_size_pct));
+    showCamSize();
+    if (!settings_mod.save(&app.prefs, app.home)) setText(app.status, lang.t("выбор камеры не сохранился: папка недоступна"));
+    syncCamPreview();
+}
+
+/// Проценты рядом с ползунком: без числа «22» ничего не говорит.
+fn showCamSize() void {
+    var buf: [16]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{d} %", .{app.prefs.cam_size}) catch "";
+    setText(app.lbl_cam_pct, text);
+}
+
 /// Заполнить список микрофонов и отметить запомненный.
 fn fillMicList() void {
     app.mic_count = devices.list(&app.mic_list).len;
@@ -5148,6 +5528,45 @@ fn wndProc(hwnd: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.wina
             _ = button(hwnd, "?", id_server_help, 478, 432, 28, 24, 0);
             _ = button(hwnd, "Редактор дорожек…", id_editor, 14, 470, 190, 30, 0);
 
+            // Кружок с камеры (#196). Два ряда: «что и откуда» и «как
+            // выглядит». Камера — не звук: её видно в готовом файле, поэтому
+            // рядом с выбором стоят размер и угол, а не спрятаны в настройки.
+            app.chk_cam = button(hwnd, "Кружок с камеры", id_cam, 14, 506, 150, 24, c.BS_AUTOCHECKBOX);
+            app.cb_cam = combo(hwnd, id_cam_dev, 170, 502, 240, 200);
+            app.cb_cam_corner = combo(hwnd, id_cam_corner, 416, 502, 94, 200);
+            addItem(app.cb_cam_corner, lang.t("правый нижний"));
+            addItem(app.cb_cam_corner, lang.t("левый нижний"));
+            addItem(app.cb_cam_corner, lang.t("правый верхний"));
+            addItem(app.cb_cam_corner, lang.t("левый верхний"));
+            app.lbl_cam_size = label(hwnd, "Размер", 14, 538, 52, 20);
+            app.sl_cam_size = rangeSlider(hwnd, id_cam_size, 70, 532, 140, 30, 5, bubble.max_size_pct);
+            app.lbl_cam_pct = label(hwnd, "", 216, 538, 40, 20);
+            app.chk_cam_mirror = button(hwnd, "Зеркало", id_cam_mirror, 258, 536, 90, 24, c.BS_AUTOCHECKBOX);
+            app.cb_cam_res = combo(hwnd, id_cam_res, 354, 530, 162, 200);
+            // Превью — на экране, поверх всех окон: по нему видно и место,
+            // и размер, и лицо. Галочка нужна, чтобы убрать его, не выключая
+            // камеру в самой записи.
+            app.chk_cam_preview = button(hwnd, "Черновик кадра", id_cam_preview, 14, 562, 156, 24, c.BS_AUTOCHECKBOX);
+            app.lbl_cam_hint = label(hwnd, "кружок можно таскать мышью", 176, 566, 338, 20);
+            fillCamList();
+            fillCamResList();
+            _ = c.SendMessageW(app.chk_cam, c.BM_SETCHECK, @intFromBool(app.prefs.cam_on), 0);
+            _ = c.SendMessageW(app.cb_cam_corner, c.CB_SETCURSEL, @intCast(cornerIndex(app.prefs.cam_corner)), 0);
+            _ = c.SendMessageW(app.sl_cam_size, tbm_setpos, 1, app.prefs.cam_size);
+            showCamSize();
+            _ = c.SendMessageW(app.chk_cam_mirror, c.BM_SETCHECK, @intFromBool(app.prefs.cam_mirror), 0);
+            _ = c.SendMessageW(app.chk_cam_preview, c.BM_SETCHECK, @intFromBool(app.prefs.cam_preview), 0);
+            // Позиция числом: точки кадра или проценты. Кому-то нужно
+            // «ровно 1180» , кому-то «63 %» — пусть будет и то и другое.
+            app.lbl_cam_pos = label(hwnd, "Позиция", 14, 596, 58, 20);
+            app.ed_cam_x = smallEdit(hwnd, id_cam_x, 76, 592, 52);
+            app.ed_cam_y = smallEdit(hwnd, id_cam_y, 132, 592, 52);
+            app.cb_cam_unit = combo(hwnd, id_cam_unit, 188, 590, 86, 200);
+            addItem(app.cb_cam_unit, "px");
+            addItem(app.cb_cam_unit, "%");
+            _ = c.SendMessageW(app.cb_cam_unit, c.CB_SETCURSEL, 1, 0);
+            showCamPos();
+
             // Принимаем файлы, брошенные мышью из проводника.
             c.DragAcceptFiles(hwnd, 1);
             // SS_NOTIFY: обычная надпись глотает щелчки, а по этой щёлкают,
@@ -5197,7 +5616,7 @@ fn wndProc(hwnd: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.wina
             _ = c.EnableWindow(app.btn_edit, 0);
             adoptLastRecording();
 
-            for ([_]c.HWND{ app.status, app.btn_record, app.btn_pause, app.btn_open, app.btn_edit, app.chk_cursor, app.cb_fps, app.cb_preset, app.lbl_file, app.chk_sound, app.chk_system, app.chk_separate, app.lbl_sound_note, app.lbl_gain, app.btn_server, app.lbl_server, app.cb_mic, app.btn_probe }) |h| applyFont(h);
+            for ([_]c.HWND{ app.status, app.btn_record, app.btn_pause, app.btn_open, app.btn_edit, app.chk_cursor, app.cb_fps, app.cb_preset, app.lbl_file, app.chk_sound, app.chk_system, app.chk_separate, app.lbl_sound_note, app.lbl_gain, app.btn_server, app.lbl_server, app.cb_mic, app.btn_probe, app.chk_cam, app.cb_cam, app.cb_cam_corner, app.lbl_cam_pct, app.chk_cam_mirror, app.cb_cam_res }) |h| applyFont(h);
             setGainEnabled(false);
             for ([_]c_int{ id_area, id_full, id_window, id_area_rec }) |id| applyFont(c.GetDlgItem(hwnd, id));
 
@@ -5205,6 +5624,7 @@ fn wndProc(hwnd: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.wina
             app.refresh_hz = screenRefresh();
             registerHotkeys(hwnd);
             addTray(hwnd);
+            syncCamPreview();
             _ = c.SetTimer(hwnd, timer_tick, 200, null);
             return 0;
         },
@@ -5216,6 +5636,13 @@ fn wndProc(hwnd: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.wina
                 id_open => openLastFile(),
                 id_open_dir => openOutDir(),
                 id_fmt_free => chooseFormat(.{}),
+                id_fmt_mobile0...id_fmt_mobile0 + aspect.phone_ratios.len - 1 => {
+                    const sc = recordScreen();
+                    var phone: [aspect.phone_ratios.len]aspect.Choice = undefined;
+                    const pn = aspect.phoneSizes(sc.width, sc.height, &phone);
+                    const at: usize = @intCast(id - id_fmt_mobile0);
+                    if (at < pn) chooseFormat(phone[at]);
+                },
                 id_fmt_size0...id_fmt_size0 + aspect.sizes.len - 1 => {
                     chooseFormat(aspect.sizes[@intCast(id - id_fmt_size0)]);
                 },
@@ -5307,6 +5734,29 @@ fn wndProc(hwnd: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.wina
                     _ = settings_mod.save(&app.prefs, app.home);
                 },
                 id_mic => if ((wp >> 16) == c.CBN_SELCHANGE) onMicChosen(),
+                id_cam => {
+                    app.prefs.cam_on = c.SendMessageW(app.chk_cam, c.BM_GETCHECK, 0, 0) == 1;
+                    _ = settings_mod.save(&app.prefs, app.home);
+                    syncCamPreview();
+                },
+                id_cam_dev => if ((wp >> 16) == c.CBN_SELCHANGE) onCamChosen(),
+                id_cam_corner => if ((wp >> 16) == c.CBN_SELCHANGE) onCamCornerChosen(),
+                id_cam_res => if ((wp >> 16) == c.CBN_SELCHANGE) onCamResChosen(),
+                id_cam_mirror => {
+                    app.prefs.cam_mirror = c.SendMessageW(app.chk_cam_mirror, c.BM_GETCHECK, 0, 0) == 1;
+                    _ = settings_mod.save(&app.prefs, app.home);
+                    syncCamPreview();
+                },
+                id_cam_x, id_cam_y => if ((wp >> 16) == c.EN_CHANGE) applyCamPos(),
+                id_cam_unit => if ((wp >> 16) == c.CBN_SELCHANGE) {
+                    app.cam_px = c.SendMessageW(app.cb_cam_unit, c.CB_GETCURSEL, 0, 0) == 0;
+                    showCamPos();
+                },
+                id_cam_preview => {
+                    app.prefs.cam_preview = c.SendMessageW(app.chk_cam_preview, c.BM_GETCHECK, 0, 0) == 1;
+                    _ = settings_mod.save(&app.prefs, app.home);
+                    syncCamPreview();
+                },
                 id_probe => startProbe(hwnd),
                 id_sound => {
                     app.sound_on = c.SendMessageW(app.chk_sound, c.BM_GETCHECK, 0, 0) != 0;
@@ -5411,7 +5861,9 @@ fn wndProc(hwnd: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.wina
             // усиление растягивает картинку, а два других меняют саму
             // спектрограмму.
             const from: usize = @bitCast(lp);
-            if (from == @intFromPtr(app.sl_detail) or from == @intFromPtr(app.sl_top)) {
+            if (from == @intFromPtr(app.sl_cam_size)) {
+                onCamSizeMoved();
+            } else if (from == @intFromPtr(app.sl_detail) or from == @intFromPtr(app.sl_top)) {
                 readSpecSliders();
                 saySpec();
             } else if (app.slider_gain != null) {
@@ -5528,6 +5980,7 @@ fn wndProc(hwnd: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.wina
             }
             if (wp == timer_frame) {
                 frame_overlay.animate();
+                syncLiveBubble();
                 app.pulse = rec_dot.pulseFromAlpha(frame_overlay.currentAlpha());
                 _ = c.InvalidateRect(app.btn_record, null, 0);
                 _ = c.InvalidateRect(app.btn_area_rec, null, 0);
@@ -5554,6 +6007,11 @@ fn wndProc(hwnd: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.wina
                     updateStatus();
                 },
                 .pause => togglePause(),
+                .web => {
+                    // Только глаза: запись не меняется, круг в файле остаётся.
+                    app.web_off = !app.web_off;
+                    syncLiveBubble();
+                },
             }
             return 0;
         },
@@ -5649,7 +6107,35 @@ fn wndProc(hwnd: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.wina
             return 0;
         },
         c.WM_DESTROY => {
+            cam_preview.close();
+            live_bubble.close();
             c.PostQuitMessage(0);
+            return 0;
+        },
+        cam_preview.wm_moved => {
+            // Кружок перетащили в черновике: доля от области — в настройки,
+            // чтобы запись встала ровно там, где его оставили.
+            app.prefs.cam_fx = cam_preview.moved_fx;
+            app.prefs.cam_fy = cam_preview.moved_fy;
+            _ = settings_mod.save(&app.prefs, app.home);
+            showCamPos();
+            return 0;
+        },
+        cam_preview.wm_closed => {
+            // Окно черновика закрыли крестиком — значит, превью больше
+            // не нужно. Галочку снимаем честно, а не держим включённой.
+            app.prefs.cam_preview = false;
+            _ = c.SendMessageW(app.chk_cam_preview, c.BM_SETCHECK, 0, 0);
+            _ = settings_mod.save(&app.prefs, app.home);
+            return 0;
+        },
+        cam_preview.wm_resized => {
+            // Потянули за край круга: размер — в настройки и на ползунок,
+            // чтобы оба места говорили одно и то же.
+            app.prefs.cam_size = cam_preview.resized_pct;
+            _ = c.SendMessageW(app.sl_cam_size, tbm_setpos, 1, app.prefs.cam_size);
+            showCamSize();
+            _ = settings_mod.save(&app.prefs, app.home);
             return 0;
         },
         else => {},
@@ -6012,6 +6498,29 @@ fn showFormatMenu(hwnd: c.HWND) void {
         const on: c.UINT = if (app.frame_fmt.same(item)) c.MF_CHECKED else c.MF_UNCHECKED;
         const grey: c.UINT = if (room) 0 else c.MF_GRAYED;
         _ = c.AppendMenuW(menu, @as(c.UINT, c.MF_STRING) | on | grey, @intCast(id_fmt_size0 + i), @ptrCast(&wide_buf));
+    }
+    _ = c.AppendMenuW(menu, c.MF_SEPARATOR, 0, null);
+    // Для телефона: вертикальные кадры отдельной секцией — их ищут
+    // глазами, а не среди 16:9. Заголовок — неактивный пункт: меню
+    // умеет только строки, а раздел должен быть назван.
+    {
+        const head = lang.t("Для телефона (вертикально)");
+        const hn = std.unicode.utf8ToUtf16Le(&wide_buf, head) catch 0;
+        wide_buf[hn] = 0;
+        _ = c.AppendMenuW(menu, c.MF_STRING | c.MF_GRAYED, 0, @ptrCast(&wide_buf));
+    }
+    var phone: [aspect.phone_ratios.len]aspect.Choice = undefined;
+    const phone_n = aspect.phoneSizes(screen.width, screen.height, &phone);
+    for (phone[0..phone_n], 0..) |item, i| {
+        const size = item.label(&buf);
+        // Рядом с точками — соотношение: «606×1080 — 9:16» понятнее,
+        // чем голые числа, которые надо делить в уме.
+        const r = aspect.phone_ratios[i];
+        const text = std.fmt.bufPrint(&line, "{s} — {d}:{d}", .{ size, r.w, r.h }) catch size;
+        const n = std.unicode.utf8ToUtf16Le(&wide_buf, text) catch continue;
+        wide_buf[n] = 0;
+        const on: c.UINT = if (app.frame_fmt.same(item)) c.MF_CHECKED else c.MF_UNCHECKED;
+        _ = c.AppendMenuW(menu, @as(c.UINT, c.MF_STRING) | on, @intCast(id_fmt_mobile0 + i), @ptrCast(&wide_buf));
     }
     _ = c.AppendMenuW(menu, c.MF_SEPARATOR, 0, null);
     // Соотношения — одной строкой: четыре пункта подряд, отличающиеся

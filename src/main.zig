@@ -30,6 +30,15 @@ const usage =
     \\        --sound          писать звук с микрофона в ту же дорожку
     \\        --system         писать и то, что идёт в колонки (сводится с микрофоном)
     \\        --separate       микрофон и колонки — двумя дорожками, а не одной
+    \\        --cam            кружок с веб-камеры в углу кадра
+    \\        --cam-device ТЕКСТ  камера по имени или номеру устройства; пусто —
+    \\                         первая, которая действительно даёт кадры
+    \\        --cam-res ШxВ    разрешение камеры; auto — разумная середина
+    \\        --cam-size N     диаметр кружка в процентах высоты кадра (22)
+    \\        --cam-corner br|bl|tr|tl  в каком углу (br — правый нижний)
+    \\        --cam-margin N   отступ от краёв в процентах высоты (3)
+    \\        --cam-border N   толщина светлой обводки в точках (3)
+    \\        --no-cam-mirror  не зеркалить картинку
     \\        --stop-file ПУТЬ закончить запись, как только появится этот файл;
     \\                         Ctrl+C и закрытие консоли тоже заканчивают запись, не портя файл
     \\        --json           последней строкой — итог в JSON: путь, код, кадры, потери, длительности
@@ -203,6 +212,15 @@ const usage_en =
     \\        --sound          record the microphone into the same track
     \\        --system         record what goes to the speakers too (mixed with the mic)
     \\        --separate       microphone and speakers as two tracks, not one
+    \\        --cam            a round webcam bubble in the corner
+    \\        --cam-device TEXT  camera by name or device path; empty is the first one
+    \\                         that actually gives frames
+    \\        --cam-res WxH    camera resolution; auto keeps a sensible middle
+    \\        --cam-size N     bubble diameter as a percentage of frame height (22)
+    \\        --cam-corner br|bl|tr|tl  which corner (br)
+    \\        --cam-margin N   gap from the edges, percentage of height (3)
+    \\        --cam-border N   light ring width in pixels (3)
+    \\        --no-cam-mirror  do not mirror the picture
     \\        --stop-file PATH stop recording as soon as this file appears;
     \\                         Ctrl+C and closing the console also finish the file cleanly
     \\        --json           last line is the result as JSON: path, code, frames, drops, durations
@@ -2359,6 +2377,16 @@ const RecordArgs = struct {
     separate: bool = false,
     /// Появился этот файл — запись заканчивается (#124).
     stop_file: ?[]const u8 = null,
+    /// Кружок с веб-камеры (#196).
+    cam: bool = false,
+    cam_device: ?[]const u8 = null,
+    cam_size: u8 = zigrec.bubble.default_size_pct,
+    cam_corner: zigrec.bubble.Corner = .bottom_right,
+    cam_margin: u8 = zigrec.bubble.default_margin_pct,
+    cam_mirror: bool = true,
+    cam_border: u8 = @intCast(zigrec.bubble.default_border),
+    cam_w: u16 = 0,
+    cam_h: u16 = 0,
     /// Итог последней строкой в JSON (#125).
     json: bool = false,
 };
@@ -2425,6 +2453,46 @@ fn parseRecordArgs(args: []const []const u8) ArgError!RecordArgs {
             if (!has_value) return ArgError.MissingValue;
             i += 1;
             out.stop_file = args[i];
+        } else if (eq(key, "--cam")) {
+            out.cam = true;
+        } else if (eq(key, "--cam-device")) {
+            if (!has_value) return ArgError.MissingValue;
+            i += 1;
+            out.cam_device = args[i];
+        } else if (eq(key, "--cam-size")) {
+            if (!has_value) return ArgError.MissingValue;
+            i += 1;
+            const v = std.fmt.parseInt(u8, args[i], 10) catch return ArgError.BadValue;
+            if (v < 5 or v > zigrec.bubble.max_size_pct) return ArgError.BadValue;
+            out.cam_size = v;
+        } else if (eq(key, "--cam-corner")) {
+            if (!has_value) return ArgError.MissingValue;
+            i += 1;
+            out.cam_corner = zigrec.bubble.Corner.parse(args[i]) orelse return ArgError.BadValue;
+        } else if (eq(key, "--cam-margin")) {
+            if (!has_value) return ArgError.MissingValue;
+            i += 1;
+            const v = std.fmt.parseInt(u8, args[i], 10) catch return ArgError.BadValue;
+            if (v > 20) return ArgError.BadValue;
+            out.cam_margin = v;
+        } else if (eq(key, "--cam-border")) {
+            if (!has_value) return ArgError.MissingValue;
+            i += 1;
+            const v = std.fmt.parseInt(u8, args[i], 10) catch return ArgError.BadValue;
+            if (v > 12) return ArgError.BadValue;
+            out.cam_border = v;
+        } else if (eq(key, "--cam-res")) {
+            if (!has_value) return ArgError.MissingValue;
+            i += 1;
+            if (!eq(args[i], "auto")) {
+                const text = args[i];
+                const sep = std.mem.indexOfScalar(u8, text, 'x') orelse return ArgError.BadValue;
+                out.cam_w = std.fmt.parseInt(u16, text[0..sep], 10) catch return ArgError.BadValue;
+                out.cam_h = std.fmt.parseInt(u16, text[sep + 1 ..], 10) catch return ArgError.BadValue;
+                if (out.cam_w < 16 or out.cam_h < 16) return ArgError.BadValue;
+            }
+        } else if (eq(key, "--no-cam-mirror")) {
+            out.cam_mirror = false;
         } else if (eq(key, "--json")) {
             out.json = true;
         } else if (eq(key, "--preset")) {
@@ -2640,6 +2708,26 @@ fn writeJson(w: anytype, path: []const u8, outcome: zigrec.errors.Outcome, facts
     });
 }
 
+fn camFailure(err: anyerror) zigrec.camera.Failure {
+    return switch (err) {
+        zigrec.camera.Error.StartupFailed => .startup,
+        zigrec.camera.Error.NotFound => .not_found,
+        zigrec.camera.Error.FormatRejected => .format,
+        zigrec.camera.Error.Lost => .lost,
+        else => .open,
+    };
+}
+
+fn camWhy(why: zigrec.camera.Failure) []const u8 {
+    return switch (why) {
+        .startup => "Media Foundation не поднялся",
+        .not_found => "камера не найдена",
+        .open => "камера занята или не открылась",
+        .format => "камера не отдала кадров в нужном формате",
+        .lost => "камера пропала посреди записи",
+    };
+}
+
 fn record(io: std.Io, allocator: std.mem.Allocator, w: anytype, path: []const u8, opt: RecordArgs) !u8 {
     try w.print("[rec] пишем в {s}: {d} с, до {d} кадров в секунду\n", .{ path, opt.seconds, opt.fps });
     try w.flush();
@@ -2774,8 +2862,40 @@ fn record(io: std.Io, allocator: std.mem.Allocator, w: anytype, path: []const u8
     // нужен свой буфер — кадр захвата открыт только на чтение.
     var painter = zigrec.cursor.Painter.init(allocator, .{ .draw = opt.cursor, .clicks = opt.clicks });
     defer painter.deinit();
+
+    // Кружок с камеры (#196): поднимаем до первого кадра. Нет камеры —
+    // пишем без кружка и говорим, почему.
+    var cam: ?*zigrec.camera.Capture = null;
+    var cam_failed: ?zigrec.camera.Failure = null;
+    if (opt.cam) {
+        // Черновик мог ещё держать камеру: даём ей кадр на освобождение.
+        _ = zigrec.camera.waitFree(800);
+        cam = zigrec.camera.Capture.start(allocator, opt.cam_device orelse "", .{
+            .width = opt.cam_w,
+            .height = opt.cam_h,
+        }) catch |err| blk: {
+            cam_failed = camFailure(err);
+            break :blk null;
+        };
+        if (cam) |cp| {
+            if (cp.waitReady(1500)) |why| {
+                cam_failed = why;
+                cp.deinit();
+                cam = null;
+            } else {
+                try w.print("[rec] камера: {d}x{d}\n", .{ cp.frameWidth(), cp.frameHeight() });
+            }
+        }
+        if (cam_failed) |why| {
+            try w.print("[rec] кружка не будет: {s}\n", .{camWhy(why)});
+        }
+    }
+    defer if (cam) |cp| cp.deinit();
+    const cam_at = zigrec.bubble.layout(area.width, area.height, opt.cam_size, opt.cam_margin, opt.cam_corner);
+    const cam_style = zigrec.bubble.Style{ .border = opt.cam_border, .mirror = opt.cam_mirror };
+
     const out_stride = area.width * 4;
-    const canvas: ?[]u8 = if (opt.cursor)
+    const canvas: ?[]u8 = if (opt.cursor or cam != null)
         try allocator.alloc(u8, @as(usize, out_stride) * area.height)
     else
         null;
@@ -2826,6 +2946,7 @@ fn record(io: std.Io, allocator: std.mem.Allocator, w: anytype, path: []const u8
     var source_lost = false;
     var silence_told = false;
     var last_frame_ns = started;
+    var last_static_ns: u64 = 0;
     while (zigrec.win32.nowNs() < until) {
         if (stop_requested.load(.acquire)) {
             stopped_early = true;
@@ -2866,6 +2987,29 @@ fn record(io: std.Io, allocator: std.mem.Allocator, w: anytype, path: []const u8
                 if (silenceReason(src, written)) |reason| {
                     silence_told = true;
                     try w.writeAll(reason);
+                }
+            }
+            // Экран стоит, а камера жива: кружок должен двигаться. Пишем
+            // десять кадров в секунду — лицо не замирает, файл не пухнет.
+            if (cam_failed == null) {
+                if (cam) |cp| {
+                    if (canvas) |buf| {
+                        const now_ns = zigrec.win32.nowNs() -| started;
+                        if (now_ns -| last_static_ns >= 100 * std.time.ns_per_ms) {
+                            if (cp.begin()) |f| {
+                                defer cp.unlock();
+                                zigrec.bubble.draw(buf, out_stride, area.width, area.height, f.pixels, f.width, f.height, f.stride, cam_at, cam_style);
+                            }
+                            enc.writeFrame(buf, out_stride, now_ns) catch |err| {
+                                try w.print("[rec] ПРОВАЛ на кодировании: {s}\n", .{@errorName(err)});
+                                enc.abort();
+                                return 1;
+                            };
+                            last_static_ns = now_ns;
+                            last_frame_ns = zigrec.win32.nowNs();
+                            written += 1;
+                        }
+                    }
                 }
             }
             continue;
@@ -2947,6 +3091,14 @@ fn record(io: std.Io, allocator: std.mem.Allocator, w: anytype, path: []const u8
                 screen.y + current.y,
                 frame.timestamp_ns,
             );
+            if (cam_failed == null) {
+                if (cam) |cp| {
+                    if (cp.begin()) |f| {
+                        defer cp.unlock();
+                        zigrec.bubble.draw(buf, out_stride, area.width, area.height, f.pixels, f.width, f.height, f.stride, cam_at, cam_style);
+                    }
+                }
+            }
             pixels = buf;
             pixels_stride = out_stride;
         }
